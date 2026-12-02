@@ -96,10 +96,15 @@ class App(tk.Tk):
         ttk.Button(bar, text="Netlist без ИИ", command=self.run_autonet).pack(side="left")
         ttk.Button(bar, text="Задание для Claude", command=self.copy_task).pack(side="left")
         ttk.Button(bar, text="Экспорт", command=self.export).pack(side="left", padx=4)
-        ttk.Button(bar, text="Печатная плата", command=self.run_pcb).pack(side="left")
-        ttk.Button(bar, text="Ассистент", command=self.assistant).pack(side="left", padx=4)
-        ttk.Button(bar, text="Папка проекта", command=self.open_folder).pack(side="left")
-        ttk.Button(bar, text="Дообучить", command=self.train).pack(side="left", padx=4)
+        bar2 = ttk.Frame(self, padding=(6, 0, 6, 4))      # вторая строка: в одну все кнопки не помещались
+        bar2.pack(side="top", fill="x")
+        ttk.Button(bar2, text="Распознать картинку…", command=self.ask_recognize).pack(side="left")
+        ttk.Button(bar2, text="Печатная плата", command=self.run_pcb).pack(side="left", padx=4)
+        ttk.Button(bar2, text="Ассистент", command=self.assistant).pack(side="left")
+        ttk.Button(bar2, text="Папка проекта", command=self.open_folder).pack(side="left", padx=4)
+        ttk.Separator(bar2, orient="vertical").pack(side="left", fill="y", padx=6)
+        ttk.Button(bar2, text="Дообучить", command=self.train).pack(side="left")
+        ttk.Button(bar2, text="Дообучить нейросети", command=self.train_nets).pack(side="left", padx=4)
 
         self.status = tk.StringVar(value="Откройте картинку схемы или папку проекта.")
         ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken",
@@ -584,9 +589,41 @@ class App(tk.Tk):
         self.train_manual = project is None
         self.after(2000, self._train_wait)
 
+    def train_nets(self, ask=True):
+        """«Дообучить нейросети»: сеть символов учится на проверенных листах (neural_train.py, видеокарта)
+        и ставится, только если на тестовых листах стало лучше; прежняя остаётся в learned/backup."""
+        if self.train_proc and self.train_proc.poll() is None:
+            return self.status.set("Обучение уже идёт…")
+        if ask and not messagebox.askyesno("Дообучить нейросети",
+                                           "Обучить сеть символов на всех проверенных листах?\n\n"
+                                           "Это 10–20 минут; окном можно пользоваться. Новая сеть заменит прежнюю, "
+                                           "только если на тестовых листах распознаёт лучше."):
+            return
+        self.bridge.action("train_nets")
+        (HERE / "learned").mkdir(exist_ok=True)
+        log = open(HERE / "learned" / "last_train.log", "w", encoding="utf-8")
+        self.train_proc = subprocess.Popen([sys.executable, str(HERE / "neural_train.py"), "train"], cwd=HERE,
+                                           stdout=log, stderr=subprocess.STDOUT,
+                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.status.set("Нейросети: собираю примеры с проверенных листов…")
+        self.train_manual, self.train_nets_run = False, True
+        self.after(2000, self._train_wait)
+
     def _train_wait(self):
         if self.train_proc and self.train_proc.poll() is None:
+            if getattr(self, "train_nets_run", False):           # ход дообучения сетей — в строке состояния
+                try:
+                    rows = (HERE / "learned" / "last_train.log").read_text(encoding="utf-8").splitlines()
+                    last = [l.strip() for l in rows if l.strip()][-1:]
+                    if last:
+                        self.status.set("Нейросети: " + last[0])
+                except Exception:
+                    pass
             return self.after(2000, self._train_wait)
+        if getattr(self, "train_nets_run", False):
+            self.train_nets_run = False
+            import autonet
+            autonet._SYMNET.clear()                              # следующий разбор — уже с новой сетью, если её поставили
         try:
             tail = (HERE / "learned" / "last_train.log").read_text(encoding="utf-8").replace("\r", "\n")
             last = [l for l in tail.splitlines() if l.strip()][-1:]
@@ -668,7 +705,23 @@ class App(tk.Tk):
         if orig:
             self._prepare(orig, self.project)
 
-    def _prepare(self, image, project):
+    def ask_recognize(self):
+        path = filedialog.askopenfilename(
+            title="Распознать схему: картинка → netlist",
+            filetypes=[("Картинки", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.gif"), ("Все", "*.*")])
+        if path:
+            self.recognize(path)
+
+    def recognize(self, path):
+        """Распознать по запросу: картинку — подготовить и собрать netlist, проект — сразу netlist."""
+        path = Path(path)
+        if path.is_dir():
+            self.open_project(path)
+            self.run_autonet()
+        else:
+            self._prepare(path, None, then=self.run_autonet)
+
+    def _prepare(self, image, project, then=None):
         self.status.set("Подготовка картинки…")
         cells, tile, deskew = self.var_cells.get(), self.var_tile.get(), self.var_deskew.get()
 
@@ -677,7 +730,7 @@ class App(tk.Tk):
                 p = core.prepare(image, project, cells, tile, deskew,
                                  progress=lambda k, n: self.after(0, self.status.set, f"Фрагменты: {k}/{n}"))
                 self.after(0, self.open_project, p)
-                self.after(100, self.run_analysis)          # сразу и анализ без ИИ
+                self.after(100, then or self.run_analysis)  # сразу и анализ без ИИ (или netlist по запросу)
             except Exception as e:
                 self.after(0, messagebox.showerror, "Ошибка подготовки", str(e))
         threading.Thread(target=work, daemon=True).start()

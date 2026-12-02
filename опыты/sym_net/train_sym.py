@@ -2,6 +2,7 @@
 #   venv312\Scripts\python.exe train_sym.py [эпох]
 # Лучшая эпоха — по 3 отложенным листам. Источник test здесь не читается.
 import json
+import os
 import sys
 import time
 from collections import Counter
@@ -11,7 +12,8 @@ import torch
 import torch.nn as nn
 
 ROOT = Path(__file__).parent
-DATA = ROOT / "data"
+DATA = Path(os.environ.get("SYM_DATA") or ROOT / "data")          # neural_train.py задаёт папку данных
+BEST = Path(os.environ.get("SYM_BEST") or ROOT / "best.pt")        # и куда положить лучшую эпоху
 CLASSES = json.loads((DATA / "classes.json").read_text(encoding="utf-8"))
 
 
@@ -110,5 +112,5 @@ if __name__ == "__main__":
         print(f"эпоха {ep}: потери {tot / (len(idx) // bs):.3f}, отложенные: тип {acc:.3f}, мусор пойман {oth:.3f}, детали сохранены {part:.3f}, {time.time() - t0:.0f} с", flush=True)
         if score >= best:
             best = score
-            torch.save(net.state_dict(), ROOT / "best.pt")
+            torch.save(net.state_dict(), BEST)
     print("лучшая", round(best, 3), flush=True)

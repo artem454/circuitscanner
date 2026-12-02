@@ -11,14 +11,17 @@
   app_screenshot — снимок окна приложения (картинка);
   app_action     — действие в приложении из белого списка (открыть проект, анализ, netlist без ИИ, плата,
                    выделить деталь, диагностика);
-  project_file   — прочитать файл текущего проекта (netlist.json, diagnosis.md, pcb/report.md…).
+  project_file   — прочитать файл текущего проекта (netlist.json, diagnosis.md, pcb/report.md…);
+  recognize_image — распознать схему по картинке без окна приложения (recognize.py): netlist и сводка.
 """
 import base64
 import json
+import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 import bridge  # noqa: E402
 
 TOOLS = [
@@ -37,6 +40,14 @@ TOOLS = [
     {"name": "project_file", "description": "Прочитать текстовый файл текущего проекта (путь относительно папки проекта, "
                                             "например netlist.json, diagnosis.md, pcb/report.md, analysis/netlist_auto.json).",
      "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
+    {"name": "recognize_image", "description": "Распознать схему по запросу: картинка (или папка *_project) → проект, netlist.json "
+                                               "с нейросетями и сводка (детали, типы, обозначения, номиналы, сомнительные). "
+                                               "Работает и без открытого приложения; проверенный netlist.json не затирает.",
+     "inputSchema": {"type": "object", "properties": {
+         "path": {"type": "string", "description": "полный путь к картинке схемы или к папке проекта"},
+         "out": {"type": "string", "description": "папка проекта (по умолчанию <имя>_project рядом с картинкой)"},
+         "enhance": {"type": "string", "enum": ["", "ultrasharp", "text2hd"], "description": "улучшение chaiNNer (по умолчанию нет)"}},
+         "required": ["path"]}},
 ]
 
 
@@ -79,6 +90,17 @@ def call(name, args):
         if not p.exists():
             return text(f"нет файла {args['path']}; в проекте: {', '.join(sorted(x.name for x in root.iterdir()))}")
         return text(p.read_text(encoding="utf-8", errors="replace")[:200000])
+    if name == "recognize_image":
+        cmd = [sys.executable, str(HERE / "recognize.py"), args["path"], "--json"]
+        if args.get("out"):
+            cmd += ["--out", args["out"]]
+        if args.get("enhance"):
+            cmd += ["--enhance", args["enhance"]]
+        p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=1800, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if p.returncode:
+            return {"content": [{"type": "text", "text": "распознавание не удалось:\n" + p.stderr[-4000:]}], "isError": True}
+        return text(p.stdout)
     raise ValueError(f"нет инструмента {name}")
 
 

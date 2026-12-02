@@ -16,6 +16,7 @@
 """
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -233,7 +234,8 @@ if __name__ == "__main__":
         print("классов", len(meta["classes"]), "надёжных", len(meta["trusted"]))
 
 
-NET = LEARNED / "sym_net.npz"                      # сеть с окружением символа (обучена вне сканера)
+# сеть с окружением символа (обучает neural_train.py); SCANNER_SYM_NET — проверить другую, не ставя её
+NET = Path(os.environ.get("SCANNER_SYM_NET") or LEARNED / "sym_net.npz")
 NS = 64
 
 

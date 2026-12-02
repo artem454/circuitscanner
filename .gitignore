@@ -19,3 +19,5 @@ learned/*.bak
 learned/pool_test/
 learned/reflabels_check.json
 learned/test_sheets.json
+learned/neural_work/
+learned/neural_train.lock

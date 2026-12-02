@@ -31,6 +31,8 @@ ACTIONS = {
     "run_analysis": "«Анализ без ИИ»",
     "run_autonet": "«Netlist без ИИ»",
     "run_pcb": "«Печатная плата»",
+    "recognize": "распознать по запросу: args.path — картинка схемы (подготовить и собрать netlist) или папка проекта",
+    "train_nets": "«Дообучить нейросети»: сеть символов на проверенных листах; ставится, только если на тесте лучше",
     "diagnose": "диагностика: args.text — неисправность словами («не запускается»)",
     "status": "показать сообщение в строке состояния: args.text",
 }
@@ -167,6 +169,10 @@ class Bridge:
                 a.run_autonet()
             elif name == "run_pcb":
                 a.run_pcb()
+            elif name == "recognize":
+                a.recognize(Path(args["path"]))
+            elif name == "train_nets":
+                a.train_nets(ask=False)
             elif name == "diagnose":
                 a.var_desc.set(args.get("text", ""))
                 a.run_diag()
