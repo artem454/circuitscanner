@@ -10,6 +10,7 @@
     python ocr.py test              — точность на отложенных образцах
 """
 import math
+import os
 import random
 import re
 import sys
@@ -118,7 +119,8 @@ def train(n_aug=10, seed=1):
 
 
 EXTRA = HERE / "learned" / "ocr_extra.npz"
-NET = HERE / "learned" / "ocr_net.npz"                 # сеть, читающая надпись целиком (обучена вне сканера)
+# сеть, читающая надпись целиком (обучает neural_train.py); SCANNER_OCR_NET — проверить другую, не ставя её
+NET = Path(os.environ.get("SCANNER_OCR_NET") or HERE / "learned" / "ocr_net.npz")
 
 
 def _conv(x, w, pad):
@@ -144,7 +146,8 @@ class NetReader:
         for i in range(int(d["n"])):
             kind = str(d[f"k{i}"])
             if kind == "conv":
-                self.layers.append(("conv", d[f"w{i}"].astype(np.float32), tuple(int(v) for v in d[f"p{i}"])))
+                bias = d[f"b{i}"].astype(np.float32) if f"b{i}" in d else None      # в старых файлах сдвигов нет
+                self.layers.append(("conv", (d[f"w{i}"].astype(np.float32), bias), tuple(int(v) for v in d[f"p{i}"])))
             elif kind == "norm":
                 self.layers.append(("norm", {a: d[f"{a}{i}"].astype(np.float32) for a in ("mean", "var", "gamma", "beta")}, None))
             elif kind == "pool":
@@ -163,7 +166,9 @@ class NetReader:
         x = (255 - g.astype(np.float32))[None] / 255
         for kind, a, b in self.layers:
             if kind == "conv":
-                x = _conv(x, a, b)
+                x = _conv(x, a[0], b)
+                if a[1] is not None:
+                    x = x + a[1].reshape(-1, 1, 1)
             elif kind == "norm":
                 x = _norm(x, a)
             elif kind == "relu":

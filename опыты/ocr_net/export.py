@@ -38,9 +38,11 @@ for m in net.body:
         k = m.kernel_size
         add("pool", p=np.array(2 if k == 2 else 1))
 head = [m for m in net.head if isinstance(m, torch.nn.Conv1d)]
-add("conv", w=head[0].weight.detach().numpy()[:, :, None, :].astype(np.float32), p=np.array((0, 2)))
+add("conv", w=head[0].weight.detach().numpy()[:, :, None, :].astype(np.float32), p=np.array((0, 2)),
+    b=head[0].bias.detach().numpy().astype(np.float32))
 add("relu")
-add("conv", w=head[1].weight.detach().numpy()[:, :, None, :].astype(np.float32), p=np.array((0, 0)))
+add("conv", w=head[1].weight.detach().numpy()[:, :, None, :].astype(np.float32), p=np.array((0, 0)),
+    b=head[1].bias.detach().numpy().astype(np.float32))
 out["n"] = np.array(i)
 np.savez_compressed(sys.argv[2], **out)
 print("файл", round(Path(sys.argv[2]).stat().st_size / 1e6, 2), "МБ, слоёв", i)

@@ -1,11 +1,14 @@
-"""Дообучение нейросети символов на проверенных листах — с проверкой и откатом.
+"""Дообучение нейросетей на проверенных листах — с проверкой и откатом.
 
-    python neural_train.py train [эпох]   — собрать примеры с проверенных листов, обучить на видеокарте,
-                                            сравнить со старой сетью на тестовых листах и поставить,
-                                            только если стало лучше (старая — в learned/backup)
-    python neural_train.py status         — какая сеть стоит, история попыток
-    python neural_train.py rollback       — вернуть предыдущую сеть
-    python neural_train.py eval [сеть.npz] — замер на тестовых листах (для отладки)
+Две сети: символов (тип детали по вырезу с окружением, learned/sym_net.npz) и надписей
+(читает обозначение или номинал целиком, learned/ocr_net.npz).
+
+    python neural_train.py train [sym|ocr|all] [эпох] — собрать примеры с проверенных листов, обучить на
+                                            видеокарте, сравнить со стоящими сетями на тестовых листах и
+                                            поставить каждую, только если с ней стало лучше (старая — в learned/backup)
+    python neural_train.py status         — какие сети стоят, история попыток
+    python neural_train.py rollback       — вернуть сети, стоявшие до последнего дообучения
+    python neural_train.py eval [символы.npz] [надписи.npz] — замер на тестовых листах (для отладки)
 
 Учебные листы — learn.registered() (их подтверждают кнопкой «Лист проверен»); тестовые
 (learn.test_sheets()) в обучение не попадают никогда, по ним только решают, ставить ли сеть.
@@ -24,18 +27,26 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 SYM = HERE / "опыты" / "sym_net"
+OCRD = HERE / "опыты" / "ocr_net"
 LEARNED = HERE / "learned"
-NET = LEARNED / "sym_net.npz"
 BACKUP = LEARNED / "backup"
 WORK = LEARNED / "neural_work"
 HISTORY = LEARNED / "neural_history.jsonl"
 LOCK = LEARNED / "neural_train.lock"
 DATA = Path(os.environ.get("SCANNER_SYM_DATA") or Path.home() / "scanner_sym" / "data")
+OCR_REAL = Path(os.environ.get("SCANNER_OCR_DATA") or Path.home() / "scanner_ocr" / "neural_real")
 TORCH_PYTHONS = [os.environ.get("SCANNER_TORCH_PYTHON") or "",
                  str(Path.home() / "scanner_yolo" / "venv312" / "Scripts" / "python.exe"),
                  str(Path.home() / "chaiNNer" / "python" / "python" / "python.exe")]
-EPOCHS = 30
+NETS = {
+    "sym": dict(title="сеть символов", file=LEARNED / "sym_net.npz", env="SCANNER_SYM_NET", dir=SYM,
+                train="train_sym.py", export="export_sym.py", epochs=30),
+    "ocr": dict(title="сеть надписей", file=LEARNED / "ocr_net.npz", env="SCANNER_OCR_NET", dir=OCRD,
+                train="train_ocr.py", export="export.py", epochs=30),
+}
+NET = NETS["sym"]["file"]
 MIN_GAIN = 3.0           # насколько должен вырасти итог на тесте, чтобы новую сеть поставили
+MIN_OCR_LABELS = 50      # меньше настоящих надписей — сеть надписей не переучиваем
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -53,7 +64,22 @@ def torch_python():
     raise RuntimeError("не найден Python с torch: укажите его в переменной SCANNER_TORCH_PYTHON")
 
 
-# ---------- примеры с проверенных листов ----------
+def sheets_for_training():
+    """Проверенные учебные листы с netlist и чистой картинкой; тестовые исключены."""
+    import core
+    import learn
+    tests = {str(Path(t).resolve()) for t in learn.test_sheets()}
+    out = []
+    for p in map(Path, learn.registered()):
+        nl_file = p / "netlist.json"
+        if str(p.resolve()) in tests or not nl_file.exists() or not (p / "clean.png").exists():
+            continue
+        if learn.truth_from_netlist(core.load_json(nl_file)):
+            out.append(p)
+    return out
+
+
+# ---------- примеры символов ----------
 
 def _covered(p, nl_time):
     """Файл примеров, уже сделанный с этого листа раньше (make_sym / add_real), если он не старше netlist."""
@@ -99,24 +125,17 @@ def _sheet(path):
     return len(Y)
 
 
-def collect():
+def collect_sym():
     """Примеры символов со всех проверенных учебных листов: новые и исправленные после прошлого раза."""
     from concurrent.futures import ProcessPoolExecutor
-    import core
-    import learn
     DATA.mkdir(parents=True, exist_ok=True)
     if not (DATA / "classes.json").exists():
         sys.path.insert(0, str(SYM))
         import make_sym
         (DATA / "classes.json").write_text(json.dumps(make_sym.CLASSES), encoding="utf-8")
-    tests = {str(Path(t).resolve()) for t in learn.test_sheets()}
     todo, kept = [], 0
-    for p in map(Path, learn.registered()):
+    for p in sheets_for_training():
         nl_file = p / "netlist.json"
-        if str(p.resolve()) in tests or not nl_file.exists() or not (p / "clean.png").exists():
-            continue
-        if not learn.truth_from_netlist(core.load_json(nl_file)):
-            continue
         old, fresh = _covered(p, nl_file.stat().st_mtime)
         mine = list(DATA.glob(f"v_{p.name[:10]}_{hashlib.md5(str(p).encode()).hexdigest()[:6]}.npz"))
         if fresh or (mine and mine[0].stat().st_mtime >= nl_file.stat().st_mtime):
@@ -131,8 +150,31 @@ def collect():
         with ProcessPoolExecutor(min(6, len(todo))) as pool:
             for k in pool.map(_sheet, todo):
                 n += k
-    say(f"проверенных листов: новых или исправленных {len(todo)} (примеров {n}), без изменений {kept}")
+    say(f"   символы: листов новых или исправленных {len(todo)} (примеров {n}), без изменений {kept}")
     return len(todo)
+
+
+# ---------- примеры надписей ----------
+
+def _labels(path):
+    sys.path.insert(0, str(OCRD))
+    import make_real
+    make_real.OUT = OCR_REAL
+    return make_real.one((path, False))
+
+
+def collect_ocr():
+    """Настоящие надписи с известным текстом со всех проверенных учебных листов (каждый раз заново)."""
+    from concurrent.futures import ProcessPoolExecutor
+    if OCR_REAL.exists():
+        shutil.rmtree(OCR_REAL)
+    OCR_REAL.mkdir(parents=True)
+    S = [str(p) for p in sheets_for_training()]
+    with ProcessPoolExecutor(min(6, max(1, len(S)))) as pool:
+        rows = [x for r in pool.map(_labels, S) for x in r]
+    (OCR_REAL / "labels.json").write_text(json.dumps(rows, ensure_ascii=False, indent=0), encoding="utf-8")
+    say(f"   надписи: листов {len(S)}, надписей с известным текстом {len(rows)}")
+    return len(rows)
 
 
 # ---------- оценка на тестовых листах ----------
@@ -143,10 +185,12 @@ def _eval_one(path):
     return enhance_eval.one((path, True, "как есть", ""))
 
 
-def evaluate(net=None):
-    """Итог сканера на тестовых листах с данной сетью (в отдельном процессе, чтобы сеть не перепутать)."""
-    env = dict(os.environ, SCANNER_SYM_NET=str(net or NET), PYTHONIOENCODING="utf-8")
-    r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "eval", str(net or NET), "--json"], cwd=HERE, env=env,
+def evaluate(nets=None):
+    """Итог сканера на тестовых листах с данными сетями {"sym": путь, "ocr": путь}; по умолчанию — стоящие.
+    В отдельном процессе, чтобы сети не перепутать."""
+    nets = dict({k: n["file"] for k, n in NETS.items()}, **(nets or {}))
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", **{NETS[k]["env"]: str(v) for k, v in nets.items()})
+    r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "eval", "--json"], cwd=HERE, env=env,
                        capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
     if r.returncode:
         raise RuntimeError("замер не удался:\n" + r.stderr[-3000:])
@@ -161,16 +205,23 @@ def _evaluate_here():
          if (Path(p) / "clean.png").exists() and learn.truth_from_netlist(core.load_json(Path(p) / "netlist.json") or {})]
     with ProcessPoolExecutor(min(6, len(S))) as pool:
         R = list(pool.map(_eval_one, S))
-    tot = {f: sum(r[f] for r in R) for f in ("n", "found", "extra", "type", "ref", "val")}
+    tot = {f: sum(r[f] for r in R) for f in ("n", "found", "extra", "type", "ref", "ref_n", "val", "val_n")}
     tot["f1"] = round(sum(r["f1"] for r in R) / len(R), 4)
     tot["sheets"] = len(R)
-    tot["score"] = tot["found"] + tot["type"] - tot["extra"] + 100 * tot["f1"]
+    tot["score"] = round(tot["found"] + tot["type"] - tot["extra"] + tot["ref"] + tot["val"] + 100 * tot["f1"], 1)
     return tot
 
 
 def show(m):
-    return (f"найдено {m['found']}/{m['n']}, тип верен {m['type']}, ложных {m['extra']}, "
-            f"связи F1 {m['f1']:.3f} (итог {m['score']:.1f}, листов {m['sheets']})")
+    return (f"найдено {m['found']}/{m['n']}, тип верен {m['type']}, ложных {m['extra']}"
+            + (f", обозначений {m['ref']}/{m['ref_n']}, номиналов {m['val']}/{m['val_n']}" if "ref_n" in m else "")
+            + f", связи F1 {m['f1']:.3f} (итог {m['score']:.1f}, листов {m['sheets']})")
+
+
+def better(new, old):
+    """Новая лучше: итог вырос не меньше чем на MIN_GAIN и ничего заметно не просело."""
+    return (new["score"] - old["score"] >= MIN_GAIN and new["found"] >= old["found"] - 2
+            and new["f1"] >= old["f1"] - 0.005 and new["ref"] + new["val"] >= old["ref"] + old["val"] - 2)
 
 
 # ---------- обучение, установка, откат ----------
@@ -190,110 +241,150 @@ def lock():
         except Exception:
             alive = 0
         if alive:
-            raise RuntimeError("дообучение нейросети уже идёт")
+            raise RuntimeError("дообучение нейросетей уже идёт")
     LEARNED.mkdir(exist_ok=True)
     LOCK.write_text(str(os.getpid()))
 
 
-def train(epochs=EPOCHS):
+def train(which="all", epochs=None):
     lock()
     try:
-        return _train(epochs)
+        return _train(["sym", "ocr"] if which == "all" else [which], epochs)
     finally:
         LOCK.unlink(missing_ok=True)
 
 
-def _train(epochs):
-    t0 = time.time()
-    py, cuda = torch_python()
-    say("1/4 примеры с проверенных листов…")
-    changed = collect()
-    WORK.mkdir(parents=True, exist_ok=True)
-    best, cand = WORK / "best.pt", WORK / "sym_net_new.npz"
-    say(f"2/4 обучение сети символов: {epochs} эпох на {'видеокарте' if cuda else 'процессоре (медленно)'}…")
-    env = dict(os.environ, SYM_DATA=str(DATA), SYM_BEST=str(best), PYTHONIOENCODING="utf-8")
-    with subprocess.Popen([py, str(SYM / "train_sym.py"), str(epochs)], cwd=SYM, env=env, stdout=subprocess.PIPE,
+def fit(key, py, epochs, env):
+    """Обучить одну сеть и выгрузить её в npz для сканера; вернуть путь к кандидату."""
+    n = NETS[key]
+    best, cand = WORK / f"{key}_best.pt", WORK / f"{key}_new.npz"
+    best.unlink(missing_ok=True)
+    env = dict(env, SYM_BEST=str(best), OCR_BEST=str(best))
+    with subprocess.Popen([py, str(n["dir"] / n["train"]), str(epochs)], cwd=n["dir"], env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                           creationflags=NO_WINDOW) as p:
         for line in p.stdout:
-            if line.startswith("эпоха") or line.startswith("лучшая") or "Error" in line:
+            if line.startswith(("эпоха", "лучшая", "настоящих")) or "Error" in line:
                 say("   " + line.rstrip())
     if p.returncode or not best.exists():
-        raise RuntimeError("обучение не удалось (см. строки выше)")
-    r = subprocess.run([py, str(SYM / "export_sym.py"), str(best), str(cand)], cwd=SYM, env=env, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+        raise RuntimeError(f"{n['title']}: обучение не удалось (см. строки выше)")
+    r = subprocess.run([py, str(n["dir"] / n["export"]), str(best), str(cand)], cwd=n["dir"], env=env, capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
     if r.returncode:
-        raise RuntimeError("не удалось сохранить сеть:\n" + r.stderr[-2000:])
-    say("3/4 замер на тестовых листах: стоящая сеть и новая…")
-    old = evaluate(NET) if NET.exists() else None
-    new = evaluate(cand)
-    if old:
-        say("   стоящая: " + show(old))
-    say("   новая:   " + show(new))
-    gain = new["score"] - (old["score"] if old else -1e9)
-    ok = gain >= MIN_GAIN and (not old or (new["found"] >= old["found"] - 2 and new["f1"] >= old["f1"] - 0.005))
-    row = dict(epochs=epochs, sheets_changed=changed, old=old, new=new, installed=ok, minutes=round((time.time() - t0) / 60, 1))
-    if ok:
-        backup = install(cand)
-        row["backup"] = backup and backup.name
-        say(f"4/4 новая сеть поставлена: итог {gain:+.1f}. Прежняя сохранена: learned/backup/{row['backup']}")
+        raise RuntimeError(f"{n['title']}: не удалось сохранить сеть:\n" + r.stderr[-2000:])
+    return cand
+
+
+def _train(keys, epochs):
+    t0 = time.time()
+    py, cuda = torch_python()
+    WORK.mkdir(parents=True, exist_ok=True)
+    say("1/4 примеры с проверенных листов…")
+    changed = collect_sym() if "sym" in keys else None
+    if "ocr" in keys and collect_ocr() < MIN_OCR_LABELS:
+        say(f"   надписей меньше {MIN_OCR_LABELS} — сеть надписей не переучиваю")
+        keys = [k for k in keys if k != "ocr"]
+    env = dict(os.environ, SYM_DATA=str(DATA), OCR_REAL=str(OCR_REAL), PYTHONIOENCODING="utf-8")
+    cands = {}
+    for k in keys:
+        e = epochs or NETS[k]["epochs"]
+        say(f"2/4 обучение: {NETS[k]['title']}, {e} эпох на {'видеокарте' if cuda else 'процессоре (медленно)'}…")
+        cands[k] = fit(k, py, e, env)
+    say("3/4 замер на тестовых листах: стоящие сети и новые…")
+    cur = evaluate()
+    say("   стоящие: " + show(cur))
+    chosen, best_m, tried = {}, cur, {}
+    for k in keys:
+        m = evaluate(dict(chosen, **{k: cands[k]}))
+        tried[k] = m
+        ok = better(m, best_m)
+        say(f"   новая {NETS[k]['title']}: " + show(m) + (" — лучше" if ok else " — не лучше"))
+        if ok:
+            chosen[k], best_m = cands[k], m
+    row = dict(nets=keys, sheets_changed=changed, old=cur, tried=tried, new=best_m, installed=sorted(chosen),
+               backups={}, minutes=round((time.time() - t0) / 60, 1))
+    for k, cand in chosen.items():
+        b = install(k, cand)
+        row["backups"][k] = b and b.name
+    if chosen:
+        say(f"4/4 поставлено: {', '.join(NETS[k]['title'] for k in chosen)}; итог {best_m['score'] - cur['score']:+.1f}. "
+            f"Прежние — в learned/backup")
     else:
-        say(f"4/4 новая сеть НЕ поставлена: на тесте не лучше (итог {gain:+.1f}); работает прежняя")
+        say("4/4 ничего не поставлено: на тесте не лучше; работают прежние сети")
     history(row)
     return row
 
 
-def install(cand):
+def install(key, cand):
     """Поставить сеть; прежнюю — в learned/backup с датой."""
-    backup = None
-    if NET.exists():
+    net, backup = NETS[key]["file"], None
+    if net.exists():
         BACKUP.mkdir(parents=True, exist_ok=True)
-        backup = BACKUP / f"sym_net_{datetime.now():%Y%m%d_%H%M%S}.npz"
-        shutil.copyfile(NET, backup)
-    tmp = NET.with_suffix(".tmp.npz")
+        backup = BACKUP / f"{net.stem}_{datetime.now():%Y%m%d_%H%M%S}.npz"
+        shutil.copyfile(net, backup)
+    tmp = net.with_suffix(".tmp.npz")
     shutil.copyfile(cand, tmp)
-    os.replace(tmp, NET)
+    os.replace(tmp, net)
     return backup
 
 
+def _rows():
+    return [json.loads(x) for x in HISTORY.read_text(encoding="utf-8").splitlines() if x.strip()] if HISTORY.exists() else []
+
+
 def rollback():
-    olds = sorted(BACKUP.glob("sym_net_*.npz")) if BACKUP.exists() else []
-    if not olds:
-        say("резервных копий нет — откатывать нечего")
+    """Вернуть сети, стоявшие до последнего дообучения, которое что-то поставило (и ещё не откатано)."""
+    rows = _rows()
+    undone = {r["undo"] for r in rows if "undo" in r}
+    last = next((r for r in reversed(rows) if (r.get("backups") or r.get("backup")) and r["t"] not in undone), None)
+    if not last:
+        say("откатывать нечего")
         return
-    prev = olds[-1]
-    if NET.exists():
-        shutil.copyfile(NET, BACKUP / f"rolled_back_{datetime.now():%Y%m%d_%H%M%S}.npz")
-    tmp = NET.with_suffix(".tmp.npz")
-    shutil.copyfile(prev, tmp)
-    os.replace(tmp, NET)
-    prev.unlink()
-    history(dict(rollback=prev.name))
-    say(f"возвращена сеть {prev.name}")
+    backups = last.get("backups") or {"sym": last["backup"]}      # старая запись: только сеть символов
+    for k, name in backups.items():
+        prev, net = BACKUP / name, NETS[k]["file"]
+        if not prev.exists():
+            say(f"нет резервной копии {name}")
+            continue
+        if net.exists():
+            shutil.copyfile(net, BACKUP / f"rolled_back_{net.stem}_{datetime.now():%Y%m%d_%H%M%S}.npz")
+        tmp = net.with_suffix(".tmp.npz")
+        shutil.copyfile(prev, tmp)
+        os.replace(tmp, net)
+        say(f"{NETS[k]['title']}: возвращена {name}")
+    history(dict(undo=last["t"], restored=backups))
 
 
 def status():
-    say(f"сеть символов: {NET} ({datetime.fromtimestamp(NET.stat().st_mtime):%Y-%m-%d %H:%M})" if NET.exists() else "сети символов нет")
-    say(f"резервных копий: {len(list(BACKUP.glob('sym_net_*.npz'))) if BACKUP.exists() else 0}; данные: {DATA}")
-    rows = [json.loads(x) for x in HISTORY.read_text(encoding="utf-8").splitlines() if x.strip()] if HISTORY.exists() else []
-    for r in rows[-5:]:
-        if "rollback" in r:
-            say(f"{r['t']}: откат к {r['rollback']}")
+    for n in NETS.values():
+        f = n["file"]
+        say(f"{n['title']}: {f.name} от {datetime.fromtimestamp(f.stat().st_mtime):%Y-%m-%d %H:%M}" if f.exists()
+            else f"{n['title']}: нет")
+    say(f"резервных копий: {len(list(BACKUP.glob('*_net_*.npz'))) if BACKUP.exists() else 0}")
+    for r in _rows()[-6:]:
+        if "undo" in r or "rollback" in r:
+            say(f"{r['t']}: откат")
         else:
-            say(f"{r['t']}: {'поставлена' if r['installed'] else 'не поставлена'}; новая — {show(r['new'])}")
+            got = r.get("installed")
+            got = ", ".join(NETS[k]["title"] for k in got) if isinstance(got, list) else ("сеть символов" if got else "")
+            say(f"{r['t']}: {'поставлено: ' + got if got else 'ничего не поставлено'}; итог — {show(r['new'])}")
 
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd == "train":
+        args = sys.argv[2:]
+        which = next((a for a in args if a in ("sym", "ocr", "all")), "all")
+        num = next((int(a) for a in args if a.isdigit()), None)
         try:
-            train(int(sys.argv[2]) if len(sys.argv) > 2 else EPOCHS)
+            train(which, num)
         except RuntimeError as e:
-            say(f"Дообучение нейросети: {e}")
+            say(f"Дообучение нейросетей: {e}")
             sys.exit(1)
     elif cmd == "eval":
-        if len(sys.argv) > 2 and sys.argv[2] != "--json":
-            os.environ["SCANNER_SYM_NET"] = str(Path(sys.argv[2]).resolve())
+        files = [a for a in sys.argv[2:] if a.endswith(".npz")]
+        for k, f in zip(("sym", "ocr"), files):
+            os.environ[NETS[k]["env"]] = str(Path(f).resolve())
         m = _evaluate_here()
         say(json.dumps(m) if "--json" in sys.argv else show(m))
     elif cmd == "rollback":

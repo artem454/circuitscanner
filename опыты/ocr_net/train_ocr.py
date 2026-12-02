@@ -3,6 +3,7 @@
 # Лучшая эпоха — по настоящим надписям 3 отложенных листов. Тестовые листы здесь не используются.
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -14,6 +15,8 @@ import torch.nn as nn
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).parent
+REAL = Path(os.environ.get("OCR_REAL") or ROOT / "real")          # neural_train.py задаёт папку надписей
+BEST = Path(os.environ.get("OCR_BEST") or ROOT / "best.pt")        # и куда положить лучшую эпоху
 FONTS = Path("C:/Windows/Fonts")
 FONT_FILES = ["arial.ttf", "arialbd.ttf", "ariali.ttf", "ARIALN.TTF", "times.ttf", "timesi.ttf", "timesbd.ttf", "cour.ttf", "courbd.ttf",
               "consola.ttf", "calibri.ttf", "calibrib.ttf", "tahoma.ttf", "tahomabd.ttf", "verdana.ttf", "segoeui.ttf", "GOST_A.TTF",
@@ -213,8 +216,8 @@ def score(net, data):
 
 if __name__ == "__main__":
     epochs = int(sys.argv[1]) if len(sys.argv) > 1 else 40
-    rows = json.loads((ROOT / "real" / "labels.json").read_text(encoding="utf-8"))
-    load = lambda r: cv2.imdecode(np.fromfile(str(ROOT / "real" / r["file"]), np.uint8), cv2.IMREAD_GRAYSCALE)
+    rows = json.loads((REAL / "labels.json").read_text(encoding="utf-8"))
+    load = lambda r: cv2.imdecode(np.fromfile(str(REAL / r["file"]), np.uint8), cv2.IMREAD_GRAYSCALE)
     train = [(load(r), clean_label(r["text"])) for r in rows if not r["test"] and not r["sheet"].startswith(DEV)]
     dev = [(load(r), r["text"]) for r in rows if not r["test"] and r["sheet"].startswith(DEV)]
     base = sum(same(r["old"], r["text"]) for r in rows if not r["test"] and r["sheet"].startswith(DEV)) / max(1, len(dev))
@@ -244,6 +247,6 @@ if __name__ == "__main__":
         print(f"эпоха {ep}: потери {tot / steps:.3f}, отложенные {acc:.3f}, {time.time() - t0:.0f} с", flush=True)
         if acc >= best:
             best = acc
-            torch.save(net.state_dict(), ROOT / "best.pt")
-    torch.save(net.state_dict(), ROOT / "last.pt")
+            torch.save(net.state_dict(), BEST)
+    torch.save(net.state_dict(), BEST.with_name("last.pt"))
     print("лучшая", round(best, 3), flush=True)
