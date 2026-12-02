@@ -6,6 +6,8 @@
     python neural_train.py train [sym|ocr|all] [эпох] — собрать примеры с проверенных листов, обучить на
                                             видеокарте, сравнить со стоящими сетями на тестовых листах и
                                             поставить каждую, только если с ней стало лучше (старая — в learned/backup)
+    python neural_train.py web [папка]    — самоподпись символов на новых схемах из интернета (без проверенного
+                                            ответа: только однозначные пары «обозначение — символ»)
     python neural_train.py status         — какие сети стоят, история попыток
     python neural_train.py rollback       — вернуть сети, стоявшие до последнего дообучения
     python neural_train.py eval [символы.npz] [надписи.npz] — замер на тестовых листах (для отладки)
@@ -34,6 +36,9 @@ WORK = LEARNED / "neural_work"
 HISTORY = LEARNED / "neural_history.jsonl"
 LOCK = LEARNED / "neural_train.lock"
 DATA = Path(os.environ.get("SCANNER_SYM_DATA") or Path.home() / "scanner_sym" / "data")
+WEB = Path(os.environ.get("SCANNER_WEB_DIR") or Path.home() / "Downloads" / "схемы_импульсные")   # опыты/схемы_500/download.py
+WEB_DONE = DATA / "web_done.json"
+WEB_DATA = DATA.parent / "web_data"   # самоподпись со схем из интернета — отдельно: в обучение по умолчанию не идёт
 OCR_REAL = Path(os.environ.get("SCANNER_OCR_DATA") or Path.home() / "scanner_ocr" / "neural_real")
 TORCH_PYTHONS = [os.environ.get("SCANNER_TORCH_PYTHON") or "",
                  str(Path.home() / "scanner_yolo" / "venv312" / "Scripts" / "python.exe"),
@@ -152,6 +157,105 @@ def collect_sym():
                 n += k
     say(f"   символы: листов новых или исправленных {len(todo)} (примеров {n}), без изменений {kept}")
     return len(todo)
+
+
+# ---------- самоподпись на схемах из интернета ----------
+
+def _dhash(g):
+    import cv2
+    s = cv2.resize(g, (17, 16), interpolation=cv2.INTER_AREA)
+    return int("".join("1" if v else "0" for v in (s[:, 1:] > s[:, :-1]).ravel()), 2)
+
+
+def _web_one(a):
+    path, clean_path = a
+    sys.path.insert(0, str(SYM))
+    import make_sym as M
+    import core
+    M.OUT = WEB_DATA
+    try:
+        img = core.imread(path)
+        if img is None:
+            return 0
+        core.imwrite(clean_path, core.clean(img))
+        M.do_self(str(clean_path))
+        out = WEB_DATA / f"p_{abs(hash(str(Path(clean_path)))) % 10 ** 10}.npz"   # имя, под которым do_self сохранил
+        return balance(out) if out.exists() else 0
+    except Exception as e:
+        print("схема", Path(path).name, e, flush=True)
+        return 0
+
+
+def balance(path, seed=0):
+    """Обломков («не деталь») со схемы — не больше половины числа деталей: иначе их на порядок больше
+    и сеть начинает отбрасывать настоящие детали (2 декабря: 65 тыс. обломков на 4 тыс. деталей)."""
+    import numpy as np
+    d = dict(np.load(path))
+    y = d["y"]
+    junk, parts = np.nonzero(y == 0)[0], np.nonzero(y != 0)[0]
+    cap = max(len(parts) // 2, 3)
+    if len(junk) > cap:
+        keep = np.sort(np.concatenate([parts, np.random.default_rng(seed).choice(junk, cap, replace=False)]))
+        d = {k: (v[keep] if k in ("c", "t", "y") else v) for k, v in d.items()}
+        tmp = Path(path).with_suffix(".tmp.npz")
+        np.savez_compressed(tmp, **d)
+        os.replace(tmp, path)
+    return len(d["y"])
+
+
+def collect_web(folder=WEB):
+    """Примеры символов с ещё не использованных картинок папки: уверенные пары «обозначение — символ»
+    (reflabels) и явные обломки. Картинки тестовых листов и уже разобранные схемы пропускаются."""
+    from concurrent.futures import ProcessPoolExecutor
+    import core
+    import learn
+    folder = Path(folder)
+    if not folder.exists():
+        return 0
+    done = set(json.loads(WEB_DONE.read_text(encoding="utf-8"))) if WEB_DONE.exists() else set()
+    used = {p.name for p in (Path.home() / "Downloads" / "схемы_импульсные_проекты").glob("*")}   # прежние 500 проектов
+    tests = []
+    for t in map(Path, learn.test_sheets()):
+        for name in ("source.png", "original.png"):
+            img = core.imread(t / name) if (t / name).exists() else None
+            if img is not None:
+                tests.append(_dhash(img[:, :, 0] if img.ndim == 3 else img))
+    todo, skipped = [], 0
+    for p in sorted(folder.glob("*.png")) + sorted(folder.glob("*.jpg")):
+        if p.name in done or p.stem in used:
+            continue
+        img = core.imread(p)
+        if img is None or any(bin(_dhash(img[:, :, 0] if img.ndim == 3 else img) ^ h).count("1") <= 8 for h in tests):
+            skipped += 1                                 # тестовый лист в обучение не попадает
+            done.add(p.name)
+            continue
+        todo.append(p)
+    n = 0
+    if todo:
+        clean_dir = DATA.parent / "web_clean"
+        clean_dir.mkdir(parents=True, exist_ok=True)
+        WEB_DATA.mkdir(parents=True, exist_ok=True)
+        with ProcessPoolExecutor(6 if os.environ.get("SCANNER_GPU") == "1" else 8) as pool:
+            for i, (p, k) in enumerate(zip(todo, pool.map(_web_one, [(str(p), str(clean_dir / p.name)) for p in todo]))):
+                n += k
+                done.add(p.name)                         # список готовых — после каждой схемы, прерывание не теряет работу
+                WEB_DONE.write_text(json.dumps(sorted(done), ensure_ascii=False), encoding="utf-8")
+                if (i + 1) % 20 == 0:
+                    say(f"   схемы из интернета: {i + 1}/{len(todo)}, примеров {n}")
+    say(f"   схемы из интернета: новых {len(todo)} (примеров символов {n}), похожих на тестовые пропущено {skipped}")
+    return len(todo)
+
+
+def web_gpu(folder=WEB):
+    """collect_web в питоне с PyTorch: свёртки сетей считает видеокарта (SCANNER_GPU=1), вдвое быстрее."""
+    try:
+        py, cuda = torch_python()
+    except RuntimeError:
+        py, cuda = None, False
+    if not cuda:
+        return collect_web(folder)
+    env = dict(os.environ, SCANNER_GPU="1", PYTHONIOENCODING="utf-8")
+    subprocess.run([py, str(Path(__file__)), "web", str(folder)], env=env, cwd=str(HERE), creationflags=NO_WINDOW)
 
 
 # ---------- примеры надписей ----------
@@ -281,6 +385,8 @@ def _train(keys, epochs):
     WORK.mkdir(parents=True, exist_ok=True)
     say("1/4 примеры с проверенных листов…")
     changed = collect_sym() if "sym" in keys else None
+    # схемы из интернета (web_gpu) в обучение не подмешиваются: 2 декабря на 789 схемах сеть символов
+    # стала хуже на тесте (ложных 74 → 87…95) — разметка без проверенного ответа слишком шумная
     if "ocr" in keys and collect_ocr() < MIN_OCR_LABELS:
         say(f"   надписей меньше {MIN_OCR_LABELS} — сеть надписей не переучиваю")
         keys = [k for k in keys if k != "ocr"]
@@ -387,6 +493,8 @@ if __name__ == "__main__":
             os.environ[NETS[k]["env"]] = str(Path(f).resolve())
         m = _evaluate_here()
         say(json.dumps(m) if "--json" in sys.argv else show(m))
+    elif cmd == "web":
+        collect_web(sys.argv[2] if len(sys.argv) > 2 else WEB)
     elif cmd == "rollback":
         rollback()
     else:

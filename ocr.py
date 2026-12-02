@@ -123,8 +123,35 @@ EXTRA = HERE / "learned" / "ocr_extra.npz"
 NET = Path(os.environ.get("SCANNER_OCR_NET") or HERE / "learned" / "ocr_net.npz")
 
 
+_GPU = None
+
+
+def _gpu():
+    """PyTorch на видеокарте, если задано SCANNER_GPU=1 (самоподпись при дообучении); иначе numpy."""
+    global _GPU
+    if _GPU is None:
+        _GPU = False
+        if os.environ.get("SCANNER_GPU") == "1":
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    _GPU = (torch, {})
+            except Exception:
+                pass
+    return _GPU
+
+
 def _conv(x, w, pad):
     """Свёртка без PyTorch: x (каналы, высота, ширина), w (выход, вход, высота, ширина)."""
+    g = _gpu()
+    if g:
+        torch, cache = g
+        wt = cache.get(id(w))
+        if wt is None or wt[0] is not w:
+            wt = cache[id(w)] = (w, torch.from_numpy(np.ascontiguousarray(w, np.float32)).cuda())
+        with torch.no_grad():
+            xt = torch.from_numpy(np.ascontiguousarray(x, np.float32)).cuda()[None]
+            return torch.nn.functional.conv2d(xt, wt[1], padding=tuple(pad))[0].cpu().numpy()
     x = np.pad(x, ((0, 0), (pad[0], pad[0]), (pad[1], pad[1])))
     win = np.lib.stride_tricks.sliding_window_view(x, w.shape[2:], axis=(1, 2))
     return np.tensordot(win, w, axes=([0, 3, 4], [1, 2, 3])).transpose(2, 0, 1)
